@@ -27,6 +27,7 @@ def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_
     from reportlab.lib.pagesizes import landscape, letter
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.lib.units import inch
+    from reportlab.graphics.shapes import Circle, Drawing, Line, Rect, String
     from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle, Paragraph
 
     output = BytesIO()
@@ -46,7 +47,7 @@ def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_
             return f"{value:.3f}"
         return str(value).encode("cp1252", errors="replace").decode("cp1252")
 
-    def add_table(rows, widths, font_size=8):
+    def add_table(rows, widths, font_size=8, extra_styles=()):
         table = Table(rows, colWidths=widths, repeatRows=1, hAlign="LEFT")
         table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e78")),
@@ -60,9 +61,107 @@ def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("LEFTPADDING", (0, 0), (-1, -1), 4),
             ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ]))
+        ] + list(extra_styles)))
         story.append(table)
         story.append(Spacer(1, 0.15 * inch))
+
+    def make_plan_drawing():
+        width, height = 9.8 * inch, 4.0 * inch
+        left, right, bottom, top = 48, 14, 36, 20
+        plot_width, plot_height = width - left - right, height - bottom - top
+        x_values = geometry[["X", "End X"]].to_numpy().ravel()
+        y_values = geometry[["Y", "End Y"]].to_numpy().ravel()
+        if not conflicts.empty:
+            x_values = np.append(x_values, conflicts["Marker X"].to_numpy())
+            y_values = np.append(y_values, conflicts["Marker Y"].to_numpy())
+
+        x_min, x_max = float(x_values.min()), float(x_values.max())
+        y_min, y_max = float(y_values.min()), float(y_values.max())
+        x_padding = max((x_max - x_min) * 0.05, 0.5)
+        y_padding = max((y_max - y_min) * 0.05, 0.5)
+        x_min, x_max = x_min - x_padding, x_max + x_padding
+        y_min, y_max = y_min - y_padding, y_max + y_padding
+        scale = min(plot_width / (x_max - x_min), plot_height / (y_max - y_min))
+        rendered_width = (x_max - x_min) * scale
+        rendered_height = (y_max - y_min) * scale
+        plot_x = left + (plot_width - rendered_width) / 2
+        plot_y = bottom + (plot_height - rendered_height) / 2
+
+        def map_point(x, y):
+            return plot_x + (x - x_min) * scale, plot_y + (y - y_min) * scale
+
+        drawing = Drawing(width, height)
+        drawing.add(Rect(
+            plot_x, plot_y, rendered_width, rendered_height,
+            fillColor=colors.white, strokeColor=colors.HexColor("#9aa9b5"), strokeWidth=0.6,
+        ))
+        for index in range(1, 5):
+            x_tick = x_min + (x_max - x_min) * index / 5
+            y_tick = y_min + (y_max - y_min) * index / 5
+            x, _ = map_point(x_tick, y_min)
+            _, y = map_point(x_min, y_tick)
+            drawing.add(Line(x, plot_y, x, plot_y + rendered_height,
+                             strokeColor=colors.HexColor("#e2e8ed"), strokeWidth=0.4))
+            drawing.add(Line(plot_x, y, plot_x + rendered_width, y,
+                             strokeColor=colors.HexColor("#e2e8ed"), strokeWidth=0.4))
+            drawing.add(String(x - 10, plot_y - 12, f"{x_tick:.1f}",
+                              fontName="Helvetica", fontSize=6, fillColor=colors.HexColor("#4b5563")))
+            drawing.add(String(plot_x - 32, y - 2, f"{y_tick:.1f}",
+                              fontName="Helvetica", fontSize=6, fillColor=colors.HexColor("#4b5563")))
+
+        drawing.add(String(plot_x + rendered_width / 2 - 22, 5, "Local X (ft)",
+                          fontName="Helvetica", fontSize=7, fillColor=colors.black))
+        drawing.add(String(2, plot_y + rendered_height / 2, "Local Y (ft)",
+                          fontName="Helvetica", fontSize=7, fillColor=colors.black))
+
+        conflict_ids, warning_ids = set(), set()
+        if not conflicts.empty:
+            conflict_rows = conflicts[conflicts["Status"] == "Conflict"]
+            warning_rows = conflicts[conflicts["Status"] == "Warning"]
+            conflict_ids.update(conflict_rows["Tieback A"])
+            conflict_ids.update(conflict_rows["Tieback B"])
+            warning_ids.update(warning_rows["Tieback A"])
+            warning_ids.update(warning_rows["Tieback B"])
+            warning_ids -= conflict_ids
+
+        tieback_colors = {
+            "Conflict": colors.HexColor("#d62728"),
+            "Warning": colors.HexColor("#e6a700"),
+            "Clear": colors.HexColor("#2ca02c"),
+        }
+        for _, row in geometry.iterrows():
+            tieback_id = row["Tieback ID"]
+            status = "Conflict" if tieback_id in conflict_ids else (
+                "Warning" if tieback_id in warning_ids else "Clear"
+            )
+            color = tieback_colors[status]
+            start_x, start_y = map_point(row["X"], row["Y"])
+            end_x, end_y = map_point(row["End X"], row["End Y"])
+            drawing.add(Line(start_x, start_y, end_x, end_y, strokeColor=color, strokeWidth=1.5))
+            drawing.add(Circle(start_x, start_y, 3.2, fillColor=color, strokeColor=color))
+            drawing.add(Circle(end_x, end_y, 2, fillColor=color, strokeColor=color))
+            label = format_value(tieback_id)
+            drawing.add(String(start_x + 4, start_y + 4, label,
+                               fontName="Helvetica", fontSize=6.5, fillColor=colors.black))
+
+        if not conflicts.empty:
+            for _, row in conflicts.iterrows():
+                marker_x, marker_y = map_point(row["Marker X"], row["Marker Y"])
+                marker_color = tieback_colors[row["Status"]]
+                drawing.add(Line(marker_x - 4, marker_y - 4, marker_x + 4, marker_y + 4,
+                                 strokeColor=marker_color, strokeWidth=1.5))
+                drawing.add(Line(marker_x - 4, marker_y + 4, marker_x + 4, marker_y - 4,
+                                 strokeColor=marker_color, strokeWidth=1.5))
+
+        legend_y = height - 12
+        for index, (label, color) in enumerate(tieback_colors.items()):
+            legend_x = width - 190 + index * 62
+            drawing.add(Line(legend_x, legend_y, legend_x + 12, legend_y,
+                             strokeColor=color, strokeWidth=2))
+            drawing.add(String(legend_x + 15, legend_y - 2, label,
+                               fontName="Helvetica", fontSize=6.5, fillColor=colors.black))
+
+        return drawing
 
     story.append(Paragraph("Conflict Criteria", styles["Heading2"]))
     add_table([
@@ -82,6 +181,10 @@ def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_
         ],
         [1.35 * inch, 0.8 * inch, 0.8 * inch, 0.95 * inch, 1.0 * inch, 1.0 * inch, 0.8 * inch],
     )
+
+    story.append(Paragraph("Plan View", styles["Heading2"]))
+    story.append(make_plan_drawing())
+    story.append(Spacer(1, 0.15 * inch))
 
     story.append(Paragraph("Calculated Tieback Geometry", styles["Heading2"]))
     geometry_columns = INPUT_COLUMNS + ["End X", "End Y", "End Elev"]
@@ -103,11 +206,18 @@ def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_
     if conflicts.empty:
         add_table([["Result"], ["No tieback pairs are within the warning distance."]], [6.8 * inch])
     else:
+        story.append(Paragraph(
+            "Higher closest-point elevation is highlighted green; lower is red.",
+            styles["Italic"],
+        ))
         conflict_rows = [[
             "Tieback Pair", "Min Distance (ft)", "Status", "A Along (ft)",
-            "B Along (ft)", "A Closest Point (X, Y, Elev)", "B Closest Point (X, Y, Elev)",
+            "B Along (ft)", "A Closest X/Y (ft)", "A Elev (ft)",
+            "B Closest X/Y (ft)", "B Elev (ft)",
         ]]
+        elevation_styles = []
         for _, row in conflicts.iterrows():
+            row_index = len(conflict_rows)
             conflict_rows.append([
                 f"{format_value(row['Tieback A'])} / {format_value(row['Tieback B'])}",
                 format_value(row["Min Distance"]),
@@ -115,14 +225,33 @@ def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_
                 format_value(row["A Distance Along"]),
                 format_value(row["B Distance Along"]),
                 ", ".join(format_value(row[key]) for key in
-                          ["A Closest X", "A Closest Y", "A Closest Elev"]),
+                          ["A Closest X", "A Closest Y"]),
+                format_value(row["A Closest Elev"]),
                 ", ".join(format_value(row[key]) for key in
-                          ["B Closest X", "B Closest Y", "B Closest Elev"]),
+                          ["B Closest X", "B Closest Y"]),
+                format_value(row["B Closest Elev"]),
+            ])
+            if row["A Closest Elev"] > row["B Closest Elev"]:
+                higher_column, lower_column = 6, 8
+            elif row["B Closest Elev"] > row["A Closest Elev"]:
+                higher_column, lower_column = 8, 6
+            else:
+                continue
+            elevation_styles.extend([
+                ("BACKGROUND", (higher_column, row_index), (higher_column, row_index),
+                 colors.HexColor("#b7e1cd")),
+                ("TEXTCOLOR", (higher_column, row_index), (higher_column, row_index),
+                 colors.HexColor("#14532d")),
+                ("BACKGROUND", (lower_column, row_index), (lower_column, row_index),
+                 colors.HexColor("#f4cccc")),
+                ("TEXTCOLOR", (lower_column, row_index), (lower_column, row_index),
+                 colors.HexColor("#7f1d1d")),
             ])
         add_table(
             conflict_rows,
-            [1.1 * inch, 0.95 * inch, 0.65 * inch, 0.8 * inch, 0.8 * inch, 1.4 * inch, 1.4 * inch],
-            font_size=7,
+            [1.0 * inch, 0.85 * inch, 0.6 * inch, 0.7 * inch, 0.7 * inch,
+             1.0 * inch, 0.65 * inch, 1.0 * inch, 0.65 * inch],
+            font_size=7, extra_styles=elevation_styles,
         )
 
     document.build(story)
