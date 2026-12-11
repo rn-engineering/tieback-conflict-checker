@@ -22,6 +22,113 @@ SAMPLE_DATA = pd.DataFrame([
 ], columns=INPUT_COLUMNS)
 
 
+def make_pdf_report(configuration, geometry, conflicts, conflict_limit, warning_limit):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import landscape, letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle, Paragraph
+
+    output = BytesIO()
+    document = SimpleDocTemplate(
+        output, pagesize=landscape(letter),
+        rightMargin=0.4 * inch, leftMargin=0.4 * inch,
+        topMargin=0.4 * inch, bottomMargin=0.4 * inch,
+    )
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("Tieback Conflict Report", styles["Title"]),
+        Spacer(1, 0.15 * inch),
+    ]
+
+    def format_value(value):
+        if isinstance(value, (int, float, np.number)):
+            return f"{value:.3f}"
+        return str(value).encode("cp1252", errors="replace").decode("cp1252")
+
+    def add_table(rows, widths, font_size=8):
+        table = Table(rows, colWidths=widths, repeatRows=1, hAlign="LEFT")
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e78")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+            ("FONTSIZE", (0, 0), (-1, -1), font_size),
+            ("LEADING", (0, 0), (-1, -1), font_size + 2),
+            ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#b7c9d6")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#edf3f8")]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(table)
+        story.append(Spacer(1, 0.15 * inch))
+
+    story.append(Paragraph("Conflict Criteria", styles["Heading2"]))
+    add_table([
+        ["Setting", "Value"],
+        ["Conflict distance (ft)", format_value(conflict_limit)],
+        ["Warning distance (ft)", format_value(warning_limit)],
+    ], [3 * inch, 2 * inch])
+
+    story.append(Paragraph("Tieback Configuration", styles["Heading2"]))
+    add_table(
+        [[
+            "Tieback ID", "X (ft)", "Y (ft)", "Start Elev (ft)", "Direction (deg)",
+            "Drill Angle (deg)", "Length (ft)",
+        ]] + [
+            [format_value(value) for value in row]
+            for row in configuration[INPUT_COLUMNS].itertuples(index=False, name=None)
+        ],
+        [1.35 * inch, 0.8 * inch, 0.8 * inch, 0.95 * inch, 1.0 * inch, 1.0 * inch, 0.8 * inch],
+    )
+
+    story.append(Paragraph("Calculated Tieback Geometry", styles["Heading2"]))
+    geometry_columns = INPUT_COLUMNS + ["End X", "End Y", "End Elev"]
+    add_table(
+        [[
+            "Tieback ID", "X (ft)", "Y (ft)", "Start Elev (ft)", "Direction (deg)",
+            "Drill Angle (deg)", "Length (ft)", "End X (ft)", "End Y (ft)",
+            "End Elev (ft)",
+        ]] + [
+            [format_value(value) for value in row]
+            for row in geometry[geometry_columns].itertuples(index=False, name=None)
+        ],
+        [1.05 * inch, 0.65 * inch, 0.65 * inch, 0.8 * inch, 0.8 * inch,
+         0.8 * inch, 0.65 * inch, 0.7 * inch, 0.7 * inch, 0.8 * inch],
+        font_size=7,
+    )
+
+    story.append(Paragraph("Conflict Report", styles["Heading2"]))
+    if conflicts.empty:
+        add_table([["Result"], ["No tieback pairs are within the warning distance."]], [6.8 * inch])
+    else:
+        conflict_rows = [[
+            "Tieback Pair", "Min Distance (ft)", "Status", "A Along (ft)",
+            "B Along (ft)", "A Closest Point (X, Y, Elev)", "B Closest Point (X, Y, Elev)",
+        ]]
+        for _, row in conflicts.iterrows():
+            conflict_rows.append([
+                f"{format_value(row['Tieback A'])} / {format_value(row['Tieback B'])}",
+                format_value(row["Min Distance"]),
+                format_value(row["Status"]),
+                format_value(row["A Distance Along"]),
+                format_value(row["B Distance Along"]),
+                ", ".join(format_value(row[key]) for key in
+                          ["A Closest X", "A Closest Y", "A Closest Elev"]),
+                ", ".join(format_value(row[key]) for key in
+                          ["B Closest X", "B Closest Y", "B Closest Elev"]),
+            ])
+        add_table(
+            conflict_rows,
+            [1.1 * inch, 0.95 * inch, 0.65 * inch, 0.8 * inch, 0.8 * inch, 1.4 * inch, 1.4 * inch],
+            font_size=7,
+        )
+
+    document.build(story)
+    return output.getvalue()
+
+
 def normalize_input(data):
     data = data.copy()
     for column in INPUT_COLUMNS:
@@ -379,4 +486,12 @@ st.download_button(
     "Download Excel report", data=output.getvalue(),
     file_name="tieback_conflict_report.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+)
+
+pdf_report = make_pdf_report(
+    assigned_data, geometry, conflicts, conflict_limit, warning_limit
+)
+st.download_button(
+    "Download PDF report", data=pdf_report,
+    file_name="tieback_conflict_report.pdf", mime="application/pdf",
 )

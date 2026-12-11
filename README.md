@@ -12,6 +12,7 @@ A Streamlit application for checking spatial conflicts between soldier pile tieb
 - Plan-view visualization with interactive conflict markers
 - Anchor geometry and conflict report tables
 - Multi-sheet Excel export
+- PDF report export with current criteria, tieback configuration, calculated geometry, and conflict results
 
 ## Run locally
 
